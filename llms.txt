@@ -37,4 +37,4 @@ go test ./... -count=1
 
 - YC RFS fit: AI for the Air-Gapped Economy, Own Your Intelligence
 - failover-budget: the runbook whose decision tree seeded the example eval suite
-- XERJ Corpus Hub: not yet selected
+- XERJ Corpus Hub: corpus live on the hub, whole repository at a pinned commit, agreed 2026-10-31
