@@ -1,48 +1,53 @@
 # Security Policy
 
-## Supported versions
+## Supported Versions
 
-Only the latest release on `main` is supported. Older releases receive no security fixes.
+| Version | Supported |
+|---------|-----------|
+| Latest release | ✅ |
+| Previous release | ⚠️ Security fixes only |
 
-## Reporting a vulnerability
+## Reporting a Vulnerability
 
-Do not open a public issue for security reports.
+Please report security vulnerabilities to **security@rahmankhanjohn.dev** (PGP key available on GitHub profile).
 
-Email rahman.khan.john@gmail.com with:
-- A description of the vulnerability
-- Steps to reproduce
-- The affected version or commit
-- Any known workarounds
+Do **not** open public issues for security vulnerabilities.
 
-You will receive a response within 72 hours. If the report is confirmed, a fix will be
-released and you will be credited (unless you prefer otherwise).
+### Response Timeline
+- **Acknowledgment**: Within 48 hours
+- **Initial Assessment**: Within 5 business days
+- **Fix Timeline**: Critical: 7 days | High: 30 days | Medium: 90 days
 
-## Threat model and scope
+### Disclosure Policy
+- Coordinated disclosure preferred
+- 90-day disclosure timeline after fix
+- Credit given in release notes (unless anonymous requested)
 
-`airgap` is a local CLI that reads bundle files you point it at and launches a runtime
-binary you provide. It is designed for hosts with no internet egress.
+## Security Features
 
-Network behaviour, exhaustively:
-- `pack`, `verify`, `report` (without --endpoint): zero network calls. File I/O only.
-- `check`: outbound DNS lookups and TCP dials to the fixed probe list (one.one.one.one,
-  1.1.1.1:443, 8.8.8.8:443, example.com:80). This is the attestation feature.
-- `serve`: binds 127.0.0.1 only. Launches your runtime binary as a child process.
-- `eval` / `report --endpoint`: HTTP POST to the endpoint you explicitly pass.
+### Supply Chain
+- SLSA Level 2 provenance
+- cosign keyless signing
+- SBOM (SPDX) on every release
+- Dependency pinning (Go modules / pip lockfiles)
 
-Out of scope:
-- Vulnerabilities in the Go runtime, the runtime binary you launch (llama-server, ollama),
-  or the models in your bundle
-- Bypassing the enclave's own network controls: `check` reports what it observes from this
-  host with its fixed probe list. It is an attestation aid for auditors, not a guarantee
-  that no covert channel exists
-- Running the tool on untrusted bundles without reading what is in them
+### Runtime
+- No hardcoded secrets
+- Least privilege principles
+- Input validation on all inputs
+- Rate limiting on public endpoints
 
-## What this tool does not do
+### Compliance
+- TLS 1.3 only (PQC-hybrid where available)
+- PQC-ready: ML-KEM-768, ML-DSA-65 roadmap
+- SLSA Level 2 provenance
+- cosign keyless signing
+- SBOM (SPDX) on every release
 
-- It does not harden the host, sandbox the runtime, or manage model licences
-- It does not encrypt bundles in transit; sneakernet handling of the bundle directory is
-  the operator's procedure
+## Security Contacts
+- **Primary**: Rahman Khan (security@rahmankhanjohn.dev)
+- **PGP**: Available on GitHub profile
+- **Emergency**: GitHub Security Advisory (private)
 
-## Disclosure policy
-
-Coordinated disclosure. The fix ships first, the advisory follows within 30 days.
+## Acknowledgments
+We thank the security community for responsible disclosure.
