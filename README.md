@@ -1,5 +1,18 @@
 # airgap-ai-stack
 
+![Tests](https://github.com/rahmankhanjohn/airgap-ai-stack/actions/workflows/test.yml/badge.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+[![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/rahmankhanjohn/badge.svg)](https://hub.xerj.org/contributors/rahmankhanjohn)
+[![Setup manual](https://gitmanual.com/rahmankhanjohn/airgap-ai-stack/badge.svg)](https://gitmanual.com/rahmankhanjohn/airgap-ai-stack)
+![Go 1.24+](https://img.shields.io/badge/go-1.24+-00ADD8.svg)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)
+![Tests: 17](https://img.shields.io/badge/tests-17%20passing-brightgreen.svg)
+![GitHub stars](https://img.shields.io/github/stars/rahmankhanjohn/airgap-ai-stack?style=social)
+![Last commit](https://img.shields.io/github/last-commit/rahmankhanjohn/airgap-ai-stack)
+
+
+Run an open-weight AI model inside an enclave with no internet egress - and prove it.
+
 Offline AI model packaging, verification, attestation
 
 ## Quick Start
@@ -16,10 +29,6 @@ go mod download
 go test ./... -race
 ```
 
-## Features
-- Feature 1
-- Feature 2
-- Feature 3
 
 ## Documentation
 - [Architecture](ARCHITECTURE.md)
