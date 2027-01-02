@@ -1,8 +1,9 @@
 // Command airgap packs, verifies, deploys, and attests AI bundles for
 // environments with no internet egress.
 //
-//	airgap pack    <dir>                     build manifest.json for a bundle
-//	airgap verify  <dir>                     check every file against the manifest
+//	airgap keygen  --out KEY                  create an ed25519 bundle-signing keypair
+//	airgap pack    [--signing-key KEY] <dir>  build manifest.json, optionally sign it
+//	airgap verify  [--signing-pubkey PUB] <dir> check files and the manifest signature
 //	airgap check                             probe egress; attest air-gap status
 //	airgap serve   <dir>                     launch the bundled inference runtime
 //	airgap eval    <dir>                     run the bundle eval suite against an endpoint
@@ -30,16 +31,17 @@ import (
 const usage = `airgap - AI bundles for environments with no internet egress
 
 Usage (flags before the directory, per Go flag convention):
-  airgap pack   [--name N] [--runtime BIN] [--port P] [--eval-suite PATH] <dir>
-  airgap verify [--json] <dir>
-  airgap check  [--timeout 5s] [--json]
+  airgap keygen --out KEY                       create an ed25519 signing keypair (KEY + KEY.pub)
+  airgap pack   [--signing-key KEY] <dir>       build manifest.json; signs it with KEY when given
+  airgap verify [--signing-pubkey KEY.pub] <dir> check every file and the manifest signature
+  airgap check  [--timeout 5s] [--json]         probe egress; attest air-gap status
   airgap serve  [--port P] [--runtime PATH] [--model FILE] <dir>
   airgap eval   [--endpoint URL] [--port P] [--json] <dir>
   airgap report [--endpoint URL] [--out FILE] <dir>
 
-Runtime: launch any OpenAI-compatible server (llama-server, ollama) from the
-bundle bin/ directory or PATH. The binary itself makes no network calls except
-the probes you ask for (check) and the endpoint you point eval at.`
+Runtime: launch an OpenAI-compatible server (llama-server) from the bundle
+bin/ directory or PATH. The binary itself makes no network calls except the
+probes you ask for (check) and the endpoint you point eval at.`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -48,6 +50,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "keygen":
+		err = cmdKeygen(os.Args[2:])
 	case "pack":
 		err = cmdPack(os.Args[2:])
 	case "verify":
@@ -80,12 +84,27 @@ func fs(args []string) *flag.FlagSet {
 	return flag.NewFlagSet(name, flag.ExitOnError)
 }
 
+func cmdKeygen(args []string) error {
+	f := fs(args)
+	out := f.String("out", "airgap.signing.key", "path for the private key (the public key lands next to it as KEY.pub)")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	pub, err := bundle.Keygen(*out)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("signing keypair written:\n  private: %s (keep offline, mode 0600)\n  public:  %s.pub (copy this with the bundle)\n  public key: %s\n", *out, *out, pub)
+	return nil
+}
+
 func cmdPack(args []string) error {
 	f := fs(args)
 	name := f.String("name", "enclave-bundle", "bundle name")
 	runtimeBin := f.String("runtime", "llama-server", "inference runtime binary")
 	port := f.Int("port", 8080, "default listen port")
 	suite := f.String("eval-suite", "", "path to the eval suite inside the bundle")
+	signingKey := f.String("signing-key", "", "ed25519 private key (from keygen); signs manifest.json when given")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -105,12 +124,19 @@ func cmdPack(args []string) error {
 	for _, fe := range m.Files {
 		fmt.Printf("  %-8s %-40s %8d bytes\n", fe.Role, fe.Path, fe.Bytes)
 	}
+	if *signingKey != "" {
+		if err := bundle.SignManifest(*signingKey, root+"/manifest.json"); err != nil {
+			return err
+		}
+		fmt.Printf("signed %s/manifest.json -> %s/manifest.json.sig\n", root, root)
+	}
 	return nil
 }
 
 func cmdVerify(args []string) error {
 	f := fs(args)
 	jsonOut := f.Bool("json", false, "machine-readable output")
+	pubkey := f.String("signing-pubkey", "", "ed25519 public key (.pub from keygen); verifies manifest.json.sig when given")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -121,6 +147,15 @@ func cmdVerify(args []string) error {
 	m, problems, err := bundle.Verify(root)
 	if err != nil {
 		return err
+	}
+	sigPath := root + "/manifest.json.sig"
+	switch {
+	case *pubkey != "":
+		if err := bundle.VerifyManifest(*pubkey, root+"/manifest.json", sigPath); err != nil {
+			problems = append(problems, err.Error())
+		}
+	case fileExists(sigPath):
+		fmt.Println("note: manifest.json.sig present; pass --signing-pubkey to verify the signature")
 	}
 	if *jsonOut {
 		out := struct {
@@ -140,6 +175,11 @@ func cmdVerify(args []string) error {
 		fmt.Println("  " + p)
 	}
 	return fmt.Errorf("%d verification problems", len(problems))
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func cmdCheck(args []string) error {
