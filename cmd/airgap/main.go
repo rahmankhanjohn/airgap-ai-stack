@@ -12,12 +12,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
@@ -31,17 +34,20 @@ import (
 const usage = `airgap - AI bundles for environments with no internet egress
 
 Usage (flags before the directory, per Go flag convention):
-  airgap keygen --out KEY                       create an ed25519 signing keypair (KEY + KEY.pub)
-  airgap pack   [--signing-key KEY] <dir>       build manifest.json; signs it with KEY when given
-  airgap verify [--signing-pubkey KEY.pub] <dir> check every file and the manifest signature
-  airgap check  [--timeout 5s] [--json]         probe egress; attest air-gap status
-  airgap serve  [--port P] [--runtime PATH] [--model FILE] <dir>
-  airgap eval   [--endpoint URL] [--port P] [--json] <dir>
-  airgap report [--endpoint URL] [--out FILE] <dir>
+  airgap keygen   --out KEY                        create an ed25519 bundle-signing keypair (KEY + KEY.pub)
+  airgap pack     [--signing-key KEY] <dir>        build manifest.json; signs it with KEY when given
+  airgap verify   [--signing-pubkey KEY.pub] <dir> check every file and the manifest signature
+  airgap check    [--timeout 5s] [--json]          probe egress; attest air-gap status
+  airgap selftest [--port P] [--runtime PATH] <dir> start the runtime, run the eval suite, report PASS/FAIL
+  airgap serve    [--port P] [--runtime PATH] [--model FILE] <dir>
+  airgap eval     [--endpoint URL] [--port P] [--json] <dir>
+  airgap report   [--endpoint URL] [--out FILE] <dir>
 
-Runtime: launch an OpenAI-compatible server (llama-server) from the bundle
-bin/ directory or PATH. The binary itself makes no network calls except the
-probes you ask for (check) and the endpoint you point eval at.`
+Runtime: launch llama-server from the bundle bin/ directory or PATH (the
+llama-server flag convention is used; other runtimes are not wired yet). The
+binary itself makes no network calls except the probes you ask for (check),
+the endpoint you point eval or selftest at, and the runtime's own loopback
+listener.`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -52,6 +58,8 @@ func main() {
 	switch os.Args[1] {
 	case "keygen":
 		err = cmdKeygen(os.Args[2:])
+	case "selftest":
+		err = cmdSelftest(os.Args[2:])
 	case "pack":
 		err = cmdPack(os.Args[2:])
 	case "verify":
@@ -212,6 +220,82 @@ func cmdCheck(args []string) error {
 	return nil
 }
 
+// resolveRuntime finds the runtime binary: an explicit path, PATH lookup, or
+// the bundle's bin/ directory.
+func resolveRuntime(root string, m *bundle.Manifest, runtimePath string) (string, error) {
+	bin := runtimePath
+	if bin == "" {
+		bin = m.Runtime.Binary
+	}
+	if path, err := exec.LookPath(bin); err == nil {
+		return path, nil
+	}
+	cand := filepath.Join(root, "bin", bin)
+	if _, statErr := os.Stat(cand); statErr == nil {
+		return cand, nil
+	}
+	return "", fmt.Errorf("runtime %q not found in PATH or %s/bin", bin, root)
+}
+
+// resolveModel returns the model file to serve: an explicit override or the
+// first file with the "model" role in the manifest.
+func resolveModel(root string, m *bundle.Manifest, override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	for _, fe := range m.Files {
+		if fe.Role == "model" {
+			return root + "/" + fe.Path, nil
+		}
+	}
+	return "", errors.New("bundle has no model file; pass --model")
+}
+
+// startRuntimeServer execs the runtime with llama-server's flag convention on
+// the given listen address.
+func startRuntimeServer(path, modelFile, listen string) (*exec.Cmd, error) {
+	host, portStr, err := net.SplitHostPort(listen)
+	if err != nil {
+		return nil, fmt.Errorf("listen address: %w", err)
+	}
+	cmd := exec.Command(path, "-m", modelFile, "--host", host, "--port", portStr)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start runtime: %w", err)
+	}
+	return cmd, nil
+}
+
+// waitForHealth polls the endpoint's /health with the same stepped cadence as
+// Playwright's pollers: read at once, then pause between reads. Returns true
+// on the first success.
+func waitForHealth(endpoint string, attempts int, pause time.Duration) bool {
+	for i := 0; i < attempts; i++ {
+		resp, err := http.Get(endpoint)
+		if err == nil {
+			resp.Body.Close()
+			return true
+		}
+		time.Sleep(pause)
+	}
+	return false
+}
+
+// stopRuntime shuts the runtime down gracefully, killing it if it ignores the
+// interrupt for 10 seconds.
+func stopRuntime(cmd *exec.Cmd) {
+	fmt.Println("shutting down runtime")
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+	}
+}
+
 func cmdServe(args []string) error {
 	f := fs(args)
 	port := f.Int("port", 8080, "listen port")
@@ -231,64 +315,112 @@ func cmdServe(args []string) error {
 	if len(problems) > 0 {
 		return fmt.Errorf("bundle failed verification (%d problems); refusing to serve", len(problems))
 	}
-	bin := *runtimePath
-	if bin == "" {
-		bin = m.Runtime.Binary
-	}
-	path, err := exec.LookPath(bin)
+	path, err := resolveRuntime(root, m, *runtimePath)
 	if err != nil {
-		// also try bundle bin/ directory
-		cand := root + "/bin/" + bin
-		if _, statErr := os.Stat(cand); statErr == nil {
-			path, err = cand, nil
-		}
-		if err != nil {
-			return fmt.Errorf("runtime %q not found in PATH or %s/bin: %w", bin, root, err)
-		}
+		return err
 	}
-	modelFile := *model
-	if modelFile == "" {
-		for _, fe := range m.Files {
-			if fe.Role == "model" {
-				modelFile = root + "/" + fe.Path
-				break
-			}
-		}
-	}
-	if modelFile == "" {
-		return fmt.Errorf("bundle has no model file; pass --model")
+	modelFile, err := resolveModel(root, m, *model)
+	if err != nil {
+		return err
 	}
 	listen := fmt.Sprintf("127.0.0.1:%d", *port)
-	cmd := exec.Command(path, "-m", modelFile, "--host", "127.0.0.1", "--port", fmt.Sprint(*port))
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start runtime: %w", err)
+	cmd, err := startRuntimeServer(path, modelFile, listen)
+	if err != nil {
+		return err
 	}
 	fmt.Printf("runtime pid %d, model %s, listening on http://%s\n", cmd.Process.Pid, modelFile, listen)
 
 	health := "http://" + listen + "/health"
-	for i := 0; i < 60; i++ {
-		resp, err := http.Get(health)
-		if err == nil {
-			resp.Body.Close()
-			fmt.Println("runtime healthy:", health)
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
+	if waitForHealth(health, 60, 500*time.Millisecond) {
+		fmt.Println("runtime healthy:", health)
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
-	fmt.Println("shutting down runtime")
-	cmd.Process.Signal(os.Interrupt)
-	done := make(chan struct{})
-	go func() { cmd.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		cmd.Process.Kill()
+	stopRuntime(cmd)
+	return nil
+}
+
+// cmdSelftest is the single-command operator validation: verify the bundle,
+// start the runtime, wait for health, and run the bundle's own eval suite
+// against it. Exit 0 means the deployment is ready for use.
+func cmdSelftest(args []string) error {
+	f := fs(args)
+	port := f.Int("port", 8123, "listen port for the self-test runtime")
+	runtimePath := f.String("runtime", "", "path to runtime binary (default: bundle manifest / PATH)")
+	model := f.String("model", "", "model file override (default: first model in manifest)")
+	if err := f.Parse(args); err != nil {
+		return err
 	}
+	if f.NArg() < 1 {
+		return fmt.Errorf("usage: airgap selftest <dir>")
+	}
+	root := f.Arg(0)
+	m, problems, err := bundle.Verify(root)
+	if err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("bundle failed verification (%d problems)", len(problems))
+	}
+	path, err := resolveRuntime(root, m, *runtimePath)
+	if err != nil {
+		return err
+	}
+	modelFile, err := resolveModel(root, m, *model)
+	if err != nil {
+		return err
+	}
+	listen := fmt.Sprintf("127.0.0.1:%d", *port)
+	cmd, err := startRuntimeServer(path, modelFile, listen)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("selftest: runtime pid %d on http://%s\n", cmd.Process.Pid, listen)
+	defer stopRuntime(cmd)
+	if !waitForHealth("http://"+listen+"/health", 60, 500*time.Millisecond) {
+		return fmt.Errorf("selftest: runtime did not become healthy within 30s")
+	}
+	fmt.Println("selftest: runtime healthy")
+	suitePath := m.EvalSuite
+	if suitePath == "" {
+		for _, fe := range m.Files {
+			if fe.Role == "eval" {
+				suitePath = fe.Path
+				break
+			}
+		}
+	}
+	if suitePath == "" {
+		fmt.Println("selftest: PASS (runtime healthy; bundle has no eval suite to run)")
+		return nil
+	}
+	suite, err := eval.LoadSuite(root + "/" + suitePath)
+	if err != nil {
+		return err
+	}
+	rep, err := eval.Run(suite, "http://"+listen, "", 120*time.Second)
+	if err != nil {
+		return err
+	}
+	for _, r := range rep.Results {
+		verdict := "PASS"
+		detail := ""
+		if !r.Passed {
+			verdict = "FAIL"
+			detail = fmt.Sprintf("%v", r.Failures)
+		}
+		if r.Error != "" {
+			verdict = "ERROR"
+			detail = r.Error
+		}
+		fmt.Printf("selftest: %-6s %-28s %s\n", verdict, r.ID, detail)
+	}
+	fmt.Printf("selftest: score %d/%d (%.0f%%)\n", rep.Passed, rep.Total, rep.Score*100)
+	if rep.Failed > 0 || rep.Passed == 0 {
+		return fmt.Errorf("selftest: eval suite failed")
+	}
+	fmt.Println("selftest: PASS - deployment ready")
 	return nil
 }
 
